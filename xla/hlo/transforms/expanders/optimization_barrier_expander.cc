@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/transforms/expanders/optimization_barrier_expander.h"
 
+#include <cstddef>
 #include <iterator>
 #include <vector>
 
@@ -23,8 +24,48 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 
 namespace xla {
+namespace {
+
+// Collects non-transparent downstream targets reachable from `worklist`.
+// Stepping through `kGetTupleElement` and `kTuple` instructions keeps relayed
+// control dependencies off nodes that a subsequent `TupleSimplifier` pass
+// either replaces with an ancestor operand (copying control predecessors
+// backward and risking a cycle) or deletes when dead (dropping control
+// predecessors). A `ROOT` `kTuple` is also kept as a target because
+// `TupleSimplifier` never deletes the computation root and `RemoveWholeTuple`
+// skips tuples with control dependencies.
+std::vector<HloInstruction*> CollectControlRelayTargets(
+    std::vector<HloInstruction*> worklist) {
+  std::vector<HloInstruction*> targets;
+  absl::flat_hash_set<HloInstruction*> visited;
+  for (size_t i = 0; i < worklist.size(); ++i) {
+    HloInstruction* curr = worklist[i];
+    if (!visited.insert(curr).second) {
+      continue;
+    }
+    if (curr->opcode() == HloOpcode::kGetTupleElement ||
+        curr->opcode() == HloOpcode::kTuple) {
+      worklist.insert(worklist.end(), curr->users().begin(),
+                      curr->users().end());
+      worklist.insert(worklist.end(), curr->control_successors().begin(),
+                      curr->control_successors().end());
+      if (curr->opcode() == HloOpcode::kTuple &&
+          curr == curr->parent()->root_instruction()) {
+        targets.push_back(curr);
+      }
+      continue;
+    }
+    targets.push_back(curr);
+  }
+  return targets;
+}
+
+}  // namespace
 
 absl::StatusOr<bool> OptimizationBarrierExpander::RunImpl(
     HloModule* module,
@@ -58,7 +99,35 @@ absl::StatusOr<bool> OptimizationBarrierExpander::RunImpl(
 
   for (HloInstruction* inst : barriers) {
     HloInstruction* arg = inst->mutable_operand(0);
-    ABSL_RETURN_IF_ERROR(arg->CopyAllControlDepsFrom(inst));
+    // Control successors of the barrier still run after its operand. Control
+    // predecessors (e.g. added by copy insertion to order the barrier after
+    // readers of its operand) must precede the barrier's users and control
+    // successors rather than its operand: moving them onto the operand would
+    // order the operand after its own consumers, forming a cycle. Step past
+    // transparent GTE/tuple users and successors so a subsequent
+    // TupleSimplifier pass neither moves predecessors back onto an ancestor
+    // operand nor drops them when removing dead tuples.
+    std::vector<HloInstruction*> successor_targets;
+    if (!inst->control_successors().empty()) {
+      successor_targets =
+          CollectControlRelayTargets({inst->control_successors().begin(),
+                                      inst->control_successors().end()});
+      for (HloInstruction* target : successor_targets) {
+        ABSL_RETURN_IF_ERROR(arg->AddControlDependencyTo(target));
+      }
+    }
+    if (!inst->control_predecessors().empty()) {
+      std::vector<HloInstruction*> user_targets = CollectControlRelayTargets(
+          {inst->users().begin(), inst->users().end()});
+      for (HloInstruction* predecessor : inst->control_predecessors()) {
+        for (HloInstruction* target : user_targets) {
+          ABSL_RETURN_IF_ERROR(predecessor->AddControlDependencyTo(target));
+        }
+        for (HloInstruction* target : successor_targets) {
+          ABSL_RETURN_IF_ERROR(predecessor->AddControlDependencyTo(target));
+        }
+      }
+    }
 
     ABSL_RETURN_IF_ERROR(inst->ReplaceAllUsesWith(arg));
     ABSL_RETURN_IF_ERROR(inst->DropAllControlDeps());
