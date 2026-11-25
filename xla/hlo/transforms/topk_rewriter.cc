@@ -58,14 +58,14 @@ limitations under the License.
 
 namespace xla {
 
-struct NanSafeGtMatch {
-  ComparisonOrder order;
-  bool is_stable_expanded;
-};
-
-static std::optional<NanSafeGtMatch> MatchNanSafeGt(HloComputation* comp) {
+std::optional<NanSafeGtMatch> MatchNanSafeGt(HloComputation* comp) {
   namespace m = match;
-  auto match_bitcast_f32 = [](int64_t parameter_number) {
+  auto scalar_const = [](auto value) {
+    return m::AnyOf<HloInstruction>(m::ConstantScalar(value),
+                                    m::Broadcast(m::ConstantScalar(value))
+                                        .WithShape(m::Shape().WithDims({})));
+  };
+  auto match_bitcast_f32 = [&](int64_t parameter_number) {
     auto param = m::Parameter(parameter_number)
                      .WithShape(m::Shape().WithElementType(F32));
     auto param_s32 =
@@ -73,31 +73,30 @@ static std::optional<NanSafeGtMatch> MatchNanSafeGt(HloComputation* comp) {
     auto param_u32 =
         m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
     return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
+        m::Lt(param_s32, scalar_const(0)),
         m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
+            m::Subtract(scalar_const(std::numeric_limits<int32_t>::max()),
                         param_u32))
             .WithShape(m::Shape().WithElementType(S32)),
         param_s32);
   };
 
-  auto match_bitcast_f32_with_convert = [](int64_t parameter_number) {
+  auto match_bitcast_f32_with_convert = [&](int64_t parameter_number) {
     auto param = m::Parameter(parameter_number)
                      .WithShape(m::Shape().WithElementType(F32));
     auto param_s32 =
         m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
     auto param_u32 =
         m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    auto max_u32 =
-        m::Convert(m::ConstantScalar(std::numeric_limits<int32_t>::max()))
-            .WithShape(m::Shape().WithElementType(U32));
-    return m::Select(m::Lt(param_s32, m::ConstantScalar(0)),
+    auto max_u32 = m::Convert(scalar_const(std::numeric_limits<int32_t>::max()))
+                       .WithShape(m::Shape().WithElementType(U32));
+    return m::Select(m::Lt(param_s32, scalar_const(0)),
                      m::BitcastConvert(m::Subtract(max_u32, param_u32))
                          .WithShape(m::Shape().WithElementType(S32)),
                      param_s32);
   };
 
-  auto match_bitcast_bf16 = [](int64_t parameter_number) {
+  auto match_bitcast_bf16 = [&](int64_t parameter_number) {
     auto param = m::Convert(m::Parameter(parameter_number)
                                 .WithShape(m::Shape().WithElementType(BF16)))
                      .WithShape(m::Shape().WithElementType(F32));
@@ -106,15 +105,15 @@ static std::optional<NanSafeGtMatch> MatchNanSafeGt(HloComputation* comp) {
     auto param_u32 =
         m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
     return m::Select(
-        m::Lt(param_s32, m::ConstantScalar(0)),
+        m::Lt(param_s32, scalar_const(0)),
         m::BitcastConvert(
-            m::Subtract(m::ConstantScalar(std::numeric_limits<int32_t>::max()),
+            m::Subtract(scalar_const(std::numeric_limits<int32_t>::max()),
                         param_u32))
             .WithShape(m::Shape().WithElementType(S32)),
         param_s32);
   };
 
-  auto match_bitcast_bf16_with_convert = [](int64_t parameter_number) {
+  auto match_bitcast_bf16_with_convert = [&](int64_t parameter_number) {
     auto param = m::Convert(m::Parameter(parameter_number)
                                 .WithShape(m::Shape().WithElementType(BF16)))
                      .WithShape(m::Shape().WithElementType(F32));
@@ -122,32 +121,31 @@ static std::optional<NanSafeGtMatch> MatchNanSafeGt(HloComputation* comp) {
         m::BitcastConvert(param).WithShape(m::Shape().WithElementType(S32));
     auto param_u32 =
         m::BitcastConvert(param).WithShape(m::Shape().WithElementType(U32));
-    auto max_u32 =
-        m::Convert(m::ConstantScalar(std::numeric_limits<int32_t>::max()))
-            .WithShape(m::Shape().WithElementType(U32));
-    return m::Select(m::Lt(param_s32, m::ConstantScalar(0)),
+    auto max_u32 = m::Convert(scalar_const(std::numeric_limits<int32_t>::max()))
+                       .WithShape(m::Shape().WithElementType(U32));
+    return m::Select(m::Lt(param_s32, scalar_const(0)),
                      m::BitcastConvert(m::Subtract(max_u32, param_u32))
                          .WithShape(m::Shape().WithElementType(S32)),
                      param_s32);
   };
 
-  auto match_generic_iec559 = [](int64_t parameter_number,
-                                 PrimitiveType fp_type,
-                                 PrimitiveType int_type) {
+  auto match_generic_iec559 = [&](int64_t parameter_number,
+                                  PrimitiveType fp_type,
+                                  PrimitiveType int_type) {
     auto param = m::Parameter(parameter_number)
                      .WithShape(m::Shape().WithElementType(fp_type));
     auto signed_value = m::BitcastConvert(param).WithShape(
         m::Shape().WithElementType(int_type));
     int64_t bit_width = primitive_util::BitWidth(fp_type);
-    auto max_value = m::ConstantScalar(LsbMask<uint64_t>(bit_width - 1));
+    auto max_value = scalar_const(LsbMask<uint64_t>(bit_width - 1));
     auto flipped_value = m::XorAnyOrder(max_value, signed_value);
-    auto is_negative = m::Lt(signed_value, m::ConstantScalar(0));
+    auto is_negative = m::Lt(signed_value, scalar_const(0));
     return m::Select(is_negative, flipped_value, signed_value);
   };
 
   auto match_generic_iec559_with_convert =
-      [](int64_t parameter_number, PrimitiveType param_type,
-         PrimitiveType fp_type, PrimitiveType int_type) {
+      [&](int64_t parameter_number, PrimitiveType param_type,
+          PrimitiveType fp_type, PrimitiveType int_type) {
         auto param = m::Parameter(parameter_number)
                          .WithShape(m::Shape().WithElementType(param_type));
         auto convert =
@@ -155,9 +153,9 @@ static std::optional<NanSafeGtMatch> MatchNanSafeGt(HloComputation* comp) {
         auto signed_value = m::BitcastConvert(convert).WithShape(
             m::Shape().WithElementType(int_type));
         int64_t bit_width = primitive_util::BitWidth(fp_type);
-        auto max_value = m::ConstantScalar(LsbMask<uint64_t>(bit_width - 1));
+        auto max_value = scalar_const(LsbMask<uint64_t>(bit_width - 1));
         auto flipped_value = m::XorAnyOrder(max_value, signed_value);
-        auto is_negative = m::Lt(signed_value, m::ConstantScalar(0));
+        auto is_negative = m::Lt(signed_value, scalar_const(0));
         return m::Select(is_negative, flipped_value, signed_value);
       };
 
@@ -191,7 +189,7 @@ static std::optional<NanSafeGtMatch> MatchNanSafeGt(HloComputation* comp) {
          params_with_type(lhs_param, type), params_with_type(rhs_param, type),
          // Indices
          params_with_type(2, S32), params_with_type(3, S32)});
-    auto const_true = m::Broadcast(m::Constant());
+    auto const_true = scalar_const(true);
     auto values_gt =
         m::Gt(&cmp, params[0], params[1]).WithPredicate(not_weak_order);
     return m::Select(const_true, values_gt, const_true);

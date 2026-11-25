@@ -27,12 +27,22 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 
 namespace xla {
+
+struct NanSafeGtMatch {
+  ComparisonOrder order;
+  bool is_stable_expanded;
+};
+
+// Checks if `comp` implements a TopK-compatible GT comparator, including
+// ComparisonExpander total-order lowerings and StableSortExpander tie-breakers.
+std::optional<NanSafeGtMatch> MatchNanSafeGt(HloComputation* comp);
 
 // This pass pattern-matches soups of HLOs executing a TopK operation and
 // replaces them with a TopK CustomCall when the given values are supported by
