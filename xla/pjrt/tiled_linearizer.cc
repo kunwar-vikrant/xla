@@ -453,82 +453,93 @@ struct LinearizerCache {
 
 LinearizerCache* linearizer_cache = new LinearizerCache;
 
-absl::InlinedVector<int64_t, 2> GetResolvedTopLevelTiling(
-    const Shape& device_shape) {
-  absl::InlinedVector<int64_t, 2> tiling_vec;
-  if (device_shape.layout().tiles().empty()) {
-    return tiling_vec;
-  }
-  const auto tile_dims = device_shape.layout().tiles(0).dimensions();
-  for (int i = 0; i < tile_dims.size(); ++i) {
-    int64_t dim = tile_dims[i];
-    if (dim == Tile::kMatchDimension) {
-      int64_t minor = tile_dims.size() - 1 - i;
-      if (minor >= device_shape.layout().minor_to_major().size()) {
-        continue;
-      }
-      int64_t logical_dim = device_shape.layout().minor_to_major(minor);
-      int64_t dim_size = device_shape.dimensions(logical_dim);
-      int64_t packing =
-          (device_shape.layout().tiles().size() > 1 &&
-           minor < device_shape.layout().tiles(1).dimensions().size())
-              ? device_shape.layout().tiles(1).dimension(
-                    device_shape.layout().tiles(1).dimensions().size() - 1 -
-                    minor)
-              : 1;
-      dim = RoundUpTo(std::max<int64_t>(dim_size, 1),
-                      std::max<int64_t>(packing, 1));
+void ResolveDeviceTilingsImpl(absl::Span<int64_t const> host_dims,
+                              const Layout& device_layout,
+                              absl::InlinedVector<int64_t, 6>& storage,
+                              std::vector<TransposePlan::Tiling>& tilings) {
+  absl::Span<const Tile> tiles = device_layout.tiles();
+  size_t total_dims = 0;
+  tilings.reserve(tiles.size());
+  for (const Tile& tile : tiles) {
+    absl::Span<int64_t const> dims = tile.dimensions();
+    tilings.push_back(TransposePlan::Tiling{dims});
+    if (absl::c_linear_search(dims, Tile::kMatchDimension)) {
+      total_dims += dims.size();
     }
-    tiling_vec.push_back(dim);
   }
-  return tiling_vec;
+  if (total_dims == 0) {
+    return;
+  }
+  // Resolve innermost to outermost so `kMatchDimension` rounds up to the next
+  // finer tile extent. Reserve once so earlier subspans remain valid.
+  storage.reserve(total_dims);
+  absl::Span<int64_t const> m2m = device_layout.minor_to_major();
+  for (int t = static_cast<int>(tiles.size()) - 1; t >= 0; --t) {
+    absl::Span<int64_t const> dims = tiles[t].dimensions();
+    if (!absl::c_linear_search(dims, Tile::kMatchDimension)) {
+      continue;
+    }
+    const size_t start = storage.size();
+    for (size_t i = 0; i < dims.size(); ++i) {
+      int64_t d = dims[i];
+      if (d == Tile::kMatchDimension) {
+        const size_t minor = dims.size() - 1 - i;
+        if (minor >= m2m.size()) {
+          continue;
+        }
+        int64_t finer_d = 1;
+        if (t + 1 < static_cast<int>(tiles.size())) {
+          absl::Span<int64_t const> finer = tilings[t + 1].tiling;
+          if (minor < finer.size()) {
+            finer_d = finer[finer.size() - 1 - minor];
+          }
+        }
+        d = RoundUpTo(std::max<int64_t>(host_dims[m2m[minor]], 1),
+                      std::max<int64_t>(finer_d, 1));
+      }
+      storage.push_back(d);
+    }
+    tilings[t] =
+        TransposePlan::Tiling{absl::MakeConstSpan(storage).subspan(start)};
+  }
 }
 
 // Returns true when `TransposePlan` can pack (or unpack) TPU 32-bit words as
 // part of the transpose itself, avoiding a second pass over the whole buffer
 // (`RepackToHardwareLayout` / `RepackToHostLayout`).
 //
-// Currently restricted to layouts whose minormost host dimension matches the
-// device lane axis, where `TransposePlan` uses its direct 2D
-// interleave/deinterleave kernels.
-// TODO(phawkins): Lift the same-minormost-dimension restriction once
-// `TransposePlan` adds vectorized kernels for transposed and 3D-rotated packed
-// layouts.
-bool CanFuseSubtilePacking(const Shape& device_shape,
-                           absl::Span<const int64_t> top_level_tiling,
-                           int64_t byte_width, int bits_per_pack,
-                           TransposePlan::Transformation transformation,
-                           bool same_minormost_dim) {
-  const auto tiles = device_shape.layout().tiles();
+// On TPU, types narrower than 32 bits (`bf16`, `s8`, `s4`, `s2`, `s1`, etc.)
+// use outer tile(s) (such as `(t0, 128)` or 3-level `(t0, 128)(t1, 128)`)
+// together with an inner tile `(packing_factor, 1)` that groups
+// `packing_factor = 32 / bits` values from adjacent rows into each 32-bit word.
+// Passing all tiling levels to `TransposePlan` handles those layouts directly.
+// Non-native element widths (such as TPU v2 `E(16)` on 8-bit types) and 64-bit
+// `ef57` conversions return false and keep using the separate repack pass.
+bool CanFuseSubtilePacking(absl::Span<const TransposePlan::Tiling> tilings,
+                           int64_t byte_width, int bits_per_pack) {
+  if (bits_per_pack <= 0 || 32 % bits_per_pack != 0 ||
+      (bits_per_pack != byte_width * 8 &&
+       !(byte_width == 1 && bits_per_pack < 8))) {
+    return false;
+  }
   const int packing_factor = 32 / bits_per_pack;
-  const bool has_subtile_packing =
-      packing_factor > 1 &&
-      (tiles.size() > 1 ||
-       (!tiles.empty() && tiles[0].dimensions().size() > 1));
-  if (!has_subtile_packing || !same_minormost_dim ||
-      transformation != TransposePlan::Transformation::kNone) {
-    return false;
+  if (tilings.size() == 1) {
+    absl::Span<int64_t const> top = tilings[0].tiling;
+    return top.size() >= 2 && top[top.size() - 2] % packing_factor == 0;
   }
-  if (top_level_tiling.size() != 2 || top_level_tiling[0] <= 0 ||
-      top_level_tiling[1] != 128 || top_level_tiling[0] % packing_factor != 0) {
-    return false;
-  }
-  if (tiles.size() > 2) {
-    return false;
-  }
-  if (tiles.size() == 2) {
-    const auto subtile = tiles[1].dimensions();
-    if (subtile.size() != 2 || subtile[0] != packing_factor ||
-        subtile[1] != 1) {
-      return false;
-    }
-  }
-  return bits_per_pack * packing_factor == 32 &&
-         (bits_per_pack == byte_width * 8 ||
-          (byte_width == 1 && bits_per_pack < 8));
+  const int64_t expected_subtile[2] = {packing_factor, 1};
+  return tilings.size() >= 2 &&
+         tilings.back().tiling == absl::MakeConstSpan(expected_subtile);
 }
 
 }  // namespace
+
+/* static */ void TiledLinearizer::ResolveDeviceTilings(
+    absl::Span<int64_t const> host_dims, const Layout& device_layout,
+    absl::InlinedVector<int64_t, 6>& storage,
+    std::vector<TransposePlan::Tiling>& tilings) {
+  ResolveDeviceTilingsImpl(host_dims, device_layout, storage, tilings);
+}
 
 /* static */ absl::Status TiledLinearizer::LinearizeUsingTransposeInto(
     absl::Span<uint8_t> dest, const void* data, const Shape& host_shape,
@@ -548,9 +559,6 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
         byte_strides, device_layout, set_padding_to_nan, dynamic_sizes,
         parallelism_options);
   }
-
-  Shape device_shape = host_shape;
-  *(device_shape.mutable_layout()) = device_layout;
 
   int64_t byte_width = primitive_util::ByteWidth(host_shape.element_type());
   int64_t prefix_size =
@@ -621,13 +629,15 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
   }
 
   // For 1D outputs, callers may omit trailing tile padding in `dest`, so leave
-  // `output_tiling_vec` empty and pad up to `dst.size()` below.
-  absl::InlinedVector<int64_t, 2> output_tiling_vec;
+  // `output_tiling` empty and pad up to `dst.size()` below.
+  absl::InlinedVector<int64_t, 6> tiling_storage;
+  std::vector<TransposePlan::Tiling> output_tiling;
   if (dims.size() > 1) {
-    output_tiling_vec = GetResolvedTopLevelTiling(device_shape);
+    TiledLinearizer::ResolveDeviceTilings(
+        host_shape.dimensions(), device_layout, tiling_storage, output_tiling);
   }
 
-  const auto tiles = device_shape.layout().tiles();
+  absl::Span<const Tile> tiles = device_layout.tiles();
   const int bits_per_pack = device_layout.element_size_in_bits() != 0
                                 ? device_layout.element_size_in_bits()
                                 : std::min<int64_t>(byte_width * 8, 32);
@@ -636,12 +646,9 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
       packing_factor > 1 &&
       (tiles.size() > 1 ||
        (!tiles.empty() && tiles[0].dimensions().size() > 1));
-  const bool same_minormost_dim =
-      !permutation.empty() &&
-      input_strides[permutation.back()] == transpose_byte_width;
-  const bool fuse_subtile_packing = CanFuseSubtilePacking(
-      device_shape, output_tiling_vec, transpose_byte_width, bits_per_pack,
-      transformation, same_minormost_dim);
+  const bool fuse_subtile_packing =
+      has_subtile_packing &&
+      CanFuseSubtilePacking(output_tiling, transpose_byte_width, bits_per_pack);
   const uint8_t pad_byte = set_padding_to_nan ? kPadByte : uint8_t{0};
   const int64_t subtile_dims[2] = {packing_factor, 1};
 
@@ -651,11 +658,15 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
   options.permutation = permutation;
   options.input_striding = TransposePlan::Striding{input_strides};
   if (fuse_subtile_packing) {
-    options.output_tiling = {TransposePlan::Tiling{output_tiling_vec},
-                             TransposePlan::Tiling{subtile_dims}};
-  } else if (!output_tiling_vec.empty()) {
-    options.output_tiling = {TransposePlan::Tiling{output_tiling_vec}};
+    if (output_tiling.size() == 1) {
+      output_tiling.push_back(TransposePlan::Tiling{subtile_dims});
+    }
+  } else if (has_subtile_packing && output_tiling.size() > 1) {
+    // Keep only the outer tile level(s); the separate repack pass handles the
+    // innermost `(packing_factor, 1)` subtile.
+    output_tiling.pop_back();
   }
+  options.output_tiling = std::move(output_tiling);
   if ((fuse_subtile_packing || !has_subtile_packing) && bits_per_pack < 8) {
     options.dest_bits_per_element = bits_per_pack;
   }
@@ -692,13 +703,7 @@ bool CanFuseSubtilePacking(const Shape& device_shape,
   // `TransposePlan` writes and pads the tiled output `[0, tiled_bytes)`. Fill
   // any trailing padding in `dst` beyond that, such as
   // `tail_padding_alignment_in_elements` or 1D padding.
-  size_t tiled_elems = 1;
-  const size_t untiled_dims = dims.size() - output_tiling_vec.size();
-  for (size_t i = 0; i < dims.size(); ++i) {
-    const int64_t tile =
-        i < untiled_dims ? 1 : output_tiling_vec[i - untiled_dims];
-    tiled_elems *= RoundUpTo<int64_t>(dims[permutation[i]], tile);
-  }
+  const size_t tiled_elems = static_cast<size_t>(plan->OutputNumElems());
   const size_t tiled_bytes =
       options.dest_bits_per_element.has_value()
           ? CeilOfRatio<size_t>(tiled_elems * *options.dest_bits_per_element,
@@ -952,9 +957,6 @@ absl::Status DelinearizeUsingTranspose(
         packing_factor);
   }
 
-  Shape device_shape = literal_shape;
-  *(device_shape.mutable_layout()) = device_layout;
-
   absl::InlinedVector<int64_t, 4> input_dims(literal_shape.dimensions().size());
   absl::InlinedVector<int64_t, 4> input_logical_dim_to_physical_dim(
       input_dims.size());
@@ -967,10 +969,12 @@ absl::Status DelinearizeUsingTranspose(
     ++dim_it;
   }
 
-  absl::InlinedVector<int64_t, 2> input_tiling_vec =
-      literal_shape.dimensions().size() > 1
-          ? GetResolvedTopLevelTiling(device_shape)
-          : absl::InlinedVector<int64_t, 2>();
+  absl::InlinedVector<int64_t, 6> tiling_storage;
+  std::vector<TransposePlan::Tiling> input_tiling;
+  if (literal_shape.dimensions().size() > 1) {
+    ResolveDeviceTilingsImpl(literal_shape.dimensions(), device_layout,
+                             tiling_storage, input_tiling);
+  }
 
   // minor_to_major maps from physical dim to logical dim.
   // permutation maps from output physical dims to input physical dims.
@@ -983,18 +987,15 @@ absl::Status DelinearizeUsingTranspose(
   }
 
   int byte_width = primitive_util::ByteWidth(literal_shape.element_type());
-  const auto tiles = device_shape.layout().tiles();
+  absl::Span<const Tile> tiles = device_layout.tiles();
   const int bits_per_pack = 32 / packing_factor;
   const bool has_subtile_packing =
       packing_factor > 1 &&
       (tiles.size() > 1 ||
        (!tiles.empty() && tiles[0].dimensions().size() > 1));
-  const bool same_minormost_dim =
-      !permutation.empty() &&
-      permutation.back() == static_cast<int64_t>(input_dims.size()) - 1;
-  const bool fuse_subtile_packing = CanFuseSubtilePacking(
-      device_shape, input_tiling_vec, byte_width, bits_per_pack,
-      TransposePlan::Transformation::kNone, same_minormost_dim);
+  const bool fuse_subtile_packing =
+      has_subtile_packing &&
+      CanFuseSubtilePacking(input_tiling, byte_width, bits_per_pack);
   // Large 1D arrays of 1-, 2-, or 4-bit values without 2D row packing (such as
   // 1D SparseCore layouts) are stored sequentially in packed bytes; setting
   // `src_bits_per_element` lets `TransposePlan` unpack them directly in
@@ -1009,11 +1010,13 @@ absl::Status DelinearizeUsingTranspose(
   options.dims = input_dims;
   options.permutation = permutation;
   if (fuse_subtile_packing) {
-    options.input_tiling = {TransposePlan::Tiling{input_tiling_vec},
-                            TransposePlan::Tiling{subtile_dims}};
-  } else if (!input_tiling_vec.empty()) {
-    options.input_tiling = {TransposePlan::Tiling{input_tiling_vec}};
+    if (input_tiling.size() == 1) {
+      input_tiling.push_back(TransposePlan::Tiling{subtile_dims});
+    }
+  } else if (has_subtile_packing && input_tiling.size() > 1) {
+    input_tiling.pop_back();
   }
+  options.input_tiling = std::move(input_tiling);
   if ((fuse_subtile_packing || fuse_1d_subbyte) && bits_per_pack < 8) {
     options.src_bits_per_element = bits_per_pack;
   }
