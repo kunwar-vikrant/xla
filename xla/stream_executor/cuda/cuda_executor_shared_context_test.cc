@@ -13,9 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Tests for CudaExecutor with
-// XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT=1, which the BUILD target
-// sets for the whole test process.
+// Tests for CudaExecutor registering host memory in the shared context, which
+// it does unless XLA_CUDA_REGISTER_HOST_MEMORY_IN_SHARED_CONTEXT is false.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
