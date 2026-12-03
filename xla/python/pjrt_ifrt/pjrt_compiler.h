@@ -20,8 +20,10 @@ limitations under the License.
 
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
+#include "xla/pjrt/pjrt_relocatable.h"
 #include "xla/python/ifrt/compiler.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/executable.h"
@@ -54,6 +56,11 @@ class PjRtCompiler final : public RTTIExtends<PjRtCompiler, Compiler> {
   tsl::Future<ExecutableRef> Compile(
       std::unique_ptr<Program> program, const Topology& topology,
       std::unique_ptr<CompileOptions> options) override;
+
+  absl::StatusOr<std::unique_ptr<xla::PjRtRelocatable>> CompileToRelocatable(
+      std::unique_ptr<Program> program, const Topology& topology,
+      std::unique_ptr<CompileOptions> options, absl::string_view name,
+      bool is_entrypoint);
 
   absl::Status IsExecutableVersionCompatible(
       const xla::ifrt::ExecutableVersion& executable_version,
