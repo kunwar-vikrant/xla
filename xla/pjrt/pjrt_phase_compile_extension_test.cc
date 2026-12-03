@@ -504,5 +504,46 @@ TEST_F(PhaseCompileExtensionTest, LinkRelocatables) {
       absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST_F(PhaseCompileExtensionTest, CompilerAsPhaseCompilerReturnsPhaseCompiler) {
+  ASSERT_OK_AND_ASSIGN(xla::PjRtCompiler * compiler,
+                       xla::GetPjRtCompiler(*topology_description_));
+  xla::PjRtPhaseCompiler* phase_compiler = compiler->AsPhaseCompiler();
+  ASSERT_NE(phase_compiler, nullptr);
+  const xla::PjRtCompiler& const_compiler = *compiler;
+  EXPECT_EQ(const_compiler.AsPhaseCompiler(), phase_compiler);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtRelocatable> relocatable,
+      phase_compiler->CompileToRelocatable(
+          xla::CompileOptions(), ParseStablehloModule(), *topology_description_,
+          /*name=*/"as_phase_compiler_op", /*is_entrypoint=*/false,
+          client_.get()));
+  EXPECT_EQ(relocatable->name(), "as_phase_compiler_op");
+}
+
+TEST(BasicPhaseCompileExtensionTest,
+     CompilerAsPhaseCompilerReturnsNullptrForInvalidExtension) {
+  ASSERT_OK_AND_ASSIGN(const PJRT_Api* c_api, pjrt::PjrtApi("sample-cpu"));
+  ASSERT_NE(c_api, nullptr);
+
+  PJRT_PhaseCompile_Extension missing_get =
+      pjrt::phase_compile_sample_plugin::CreateSamplePhaseCompileExtension();
+  missing_get.base.next = nullptr;
+  missing_get.phase_compile_get_compiler = nullptr;
+  PJRT_Api api_missing_get = *c_api;
+  api_missing_get.extension_start = &missing_get.base;
+  xla::PjRtCApiCompiler compiler_missing_get(&api_missing_get);
+  EXPECT_EQ(compiler_missing_get.AsPhaseCompiler(), nullptr);
+
+  PJRT_PhaseCompile_Extension missing_destroy =
+      pjrt::phase_compile_sample_plugin::CreateSamplePhaseCompileExtension();
+  missing_destroy.base.next = nullptr;
+  missing_destroy.phase_compile_destroy_compiler = nullptr;
+  PJRT_Api api_missing_destroy = *c_api;
+  api_missing_destroy.extension_start = &missing_destroy.base;
+  xla::PjRtCApiCompiler compiler_missing_destroy(&api_missing_destroy);
+  EXPECT_EQ(compiler_missing_destroy.AsPhaseCompiler(), nullptr);
+}
+
 }  // namespace
 }  // namespace pjrt

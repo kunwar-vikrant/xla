@@ -28,6 +28,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
+#include "absl/base/call_once.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
@@ -5248,6 +5249,69 @@ PjRtCApiCompiler::DeserializePjRtTopologyDescription(
                                                        /*owned=*/true);
 }
 
+namespace {
+
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> CreateCApiPhaseCompiler(
+    const PJRT_Api* c_api) {
+  // Ensure the Phase Compile extension is available and that the
+  // 'phase_compile_get_compiler' and 'phase_compile_destroy_compiler'
+  // callbacks are defined, as they are mandatory for the PjRtCApiPhaseCompiler
+  // to function.
+  auto phase_compile_extension =
+      pjrt::FindExtension<PJRT_PhaseCompile_Extension>(
+          c_api, PJRT_Extension_Type::PJRT_Extension_Type_PhaseCompile);
+  if (phase_compile_extension == nullptr) {
+    return absl::InternalError("Phase compile extension not found");
+  }
+
+  if (phase_compile_extension->phase_compile_get_compiler == nullptr) {
+    return absl::InternalError(
+        "phase_compile_get_compiler callback of the phase compile extension "
+        "must not be null");
+  }
+  if (phase_compile_extension->phase_compile_destroy_compiler == nullptr) {
+    return absl::InternalError(
+        "phase_compile_destroy_compiler callback of the phase compile "
+        "extension must not be null");
+  }
+
+  PJRT_PhaseCompile_Get_Compiler_Args get_compiler_args;
+  get_compiler_args.struct_size =
+      PJRT_PhaseCompile_Get_Compiler_Args_STRUCT_SIZE;
+  get_compiler_args.extension_start = nullptr;
+  RETURN_STATUS_IF_PJRT_ERROR(
+      phase_compile_extension->phase_compile_get_compiler(&get_compiler_args),
+      c_api);
+
+  return std::make_unique<PjRtCApiPhaseCompiler>(
+      c_api, phase_compile_extension, get_compiler_args.phase_compiler);
+}
+
+}  // namespace
+
+PjRtPhaseCompiler* PjRtCApiCompiler::AsPhaseCompiler() {
+  return const_cast<PjRtPhaseCompiler*>(
+      static_cast<const PjRtCApiCompiler*>(this)->AsPhaseCompiler());
+}
+
+const PjRtPhaseCompiler* PjRtCApiCompiler::AsPhaseCompiler() const {
+  absl::call_once(phase_compiler_once_, [this] {
+    if (c_api_ == nullptr) {
+      return;
+    }
+    absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> phase_compiler =
+        CreateCApiPhaseCompiler(c_api_);
+    if (phase_compiler.ok()) {
+      phase_compiler_ = std::move(*phase_compiler);
+    } else {
+      VLOG(1) << "PjRtCApiCompiler::AsPhaseCompiler() unavailable: "
+              << phase_compiler.status();
+    }
+  });
+  return phase_compiler_.get();
+}
+
 // -------------------------------- API access ---------------------------------
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetCApiClient(
@@ -5363,38 +5427,7 @@ absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler(
     return absl::InternalError(
         absl::StrCat("PJRT C API is nullptr for ", device_type));
   }
-  // Ensure the Phase Compile extension is available and that the
-  // 'phase_compile_get_compiler' and 'phase_compile_destroy_compiler'
-  // callbacks are defined, as they are mandatory for the PjRtCApiPhaseCompiler
-  // to function.
-  auto phase_compile_extension =
-      pjrt::FindExtension<PJRT_PhaseCompile_Extension>(
-          c_api, PJRT_Extension_Type::PJRT_Extension_Type_PhaseCompile);
-  if (phase_compile_extension == nullptr) {
-    return absl::InternalError("Phase compile extension not found");
-  }
-
-  if (phase_compile_extension->phase_compile_get_compiler == nullptr) {
-    return absl::InternalError(
-        "phase_compile_get_compiler callback of the phase compile extension "
-        "must not be null");
-  }
-  if (phase_compile_extension->phase_compile_destroy_compiler == nullptr) {
-    return absl::InternalError(
-        "phase_compile_destroy_compiler callback of the phase compile "
-        "extension must not be null");
-  }
-
-  PJRT_PhaseCompile_Get_Compiler_Args get_compiler_args;
-  get_compiler_args.struct_size =
-      PJRT_PhaseCompile_Get_Compiler_Args_STRUCT_SIZE;
-  get_compiler_args.extension_start = nullptr;
-  RETURN_STATUS_IF_PJRT_ERROR(
-      phase_compile_extension->phase_compile_get_compiler(&get_compiler_args),
-      c_api);
-
-  return std::make_unique<PjRtCApiPhaseCompiler>(
-      c_api, phase_compile_extension, get_compiler_args.phase_compiler);
+  return CreateCApiPhaseCompiler(c_api);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtPhaseCompiler>> GetCApiPhaseCompiler() {

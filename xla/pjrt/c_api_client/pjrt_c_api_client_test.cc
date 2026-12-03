@@ -726,6 +726,18 @@ TEST(PjRtClientTest, CompilerCompileWithoutClientUsesStableHloVersion) {
   EXPECT_NE(executable, nullptr);
 }
 
+TEST(PjRtClientTest, CompilerAsPhaseCompilerReturnsNullptrWithoutExtension) {
+  const PJRT_Api* c_api = ::pjrt::cpu_plugin::GetCpuPjrtApi();
+  ASSERT_NE(c_api, nullptr);
+  PjRtCApiCompiler compiler(c_api);
+  EXPECT_EQ(compiler.AsPhaseCompiler(), nullptr);
+  const PjRtCApiCompiler& const_compiler = compiler;
+  EXPECT_EQ(const_compiler.AsPhaseCompiler(), nullptr);
+
+  PjRtCApiCompiler null_compiler(nullptr);
+  EXPECT_EQ(null_compiler.AsPhaseCompiler(), nullptr);
+}
+
 TEST(PjRtClientTest, CompileWorksInplace) {
   SetUpCpuPjRtApi();
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
