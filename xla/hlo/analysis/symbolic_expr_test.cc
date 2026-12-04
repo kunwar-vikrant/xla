@@ -112,17 +112,15 @@ TEST_F(SymbolicExprTest, SafeEvaluate) {
   SymbolicExpr expr = (((v0 + 42) * v1.min(2).max(0)) / 2).ceilDiv(2);
 
   // Normal execution.
-  EXPECT_EQ(SafeEvaluateSymbolicExpr(expr, {5}, {1}),
-            std::optional<int64_t>(12));
+  EXPECT_EQ(expr.SafeEvaluate({5, 1}), std::optional<int64_t>(12));
 
   // Division by zero.
   SymbolicExpr div_by_zero = v0 / 0;
-  EXPECT_EQ(SafeEvaluateSymbolicExpr(div_by_zero, {5}, {}), std::nullopt);
+  EXPECT_EQ(div_by_zero.SafeEvaluate({5}), std::nullopt);
 
   // Overflow in multiplication.
   SymbolicExpr overflow_mul = v0 * 2;
-  EXPECT_EQ(SafeEvaluateSymbolicExpr(overflow_mul,
-                                     {std::numeric_limits<int64_t>::max()}, {}),
+  EXPECT_EQ(overflow_mul.SafeEvaluate({std::numeric_limits<int64_t>::max()}),
             std::nullopt);
 }
 
@@ -131,6 +129,13 @@ TEST_F(SymbolicExprTest, Evaluate_Invalid) {
 
   EXPECT_DEATH(add.Evaluate({5}),
                "Evaluate has not provided a value for VariableID 1.");
+}
+
+TEST_F(SymbolicExprTest, SafeEvaluate_FailsOnMissingVariable) {
+  SymbolicExpr add = v0 + v1;
+
+  EXPECT_DEATH(add.SafeEvaluate({5}),
+               "SafeEvaluate has not provided a value for VariableID 1.");
 }
 
 class SymbolicExprEvaluateDivModTest

@@ -78,6 +78,11 @@ class SymbolicExpr {
 
   // Safely evaluates the given expression, returning nullopt if the result is
   // undefined (due to undefined behavior, e.g. division by zero or overflow).
+  // Like `Evaluate` CHECK-fails if `variable_values` does not contain a value
+  // for a used variable.
+  std::optional<int64_t> SafeEvaluate(
+      absl::Span<const int64_t> variable_values) const;
+
   SymbolicExpr ReplaceVariables(
       absl::Span<const SymbolicExpr> substitutions) const;
   // Replaces dimensions and symbols, shifting symbols if `sym_replacements` is
@@ -194,13 +199,6 @@ SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
                                     mlir::MLIRContext* mlir_context);
 llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
     llvm::ArrayRef<int64_t> constants, mlir::MLIRContext* mlir_context);
-
-// TODO: b/459357586 - This method is needed for IndexingMap, but
-// dimensions and symbols are SymbolicMap specific. We should refactor it and
-// include it as a method inside the class.
-std::optional<int64_t> SafeEvaluateSymbolicExpr(SymbolicExpr expr,
-                                                absl::Span<int64_t const> dims,
-                                                absl::Span<int64_t const> syms);
 
 }  // namespace xla
 
