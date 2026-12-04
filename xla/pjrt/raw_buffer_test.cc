@@ -202,11 +202,12 @@ TEST(RawBufferTest, ExternalDmaAccessForwardsInfo) {
   EXPECT_FALSE(access.IsAvailable());
 
   buffer->SetInfo(PjRtRawBufferInterface::ExternalDmaInfo{
-      /*fd=*/7, /*offset=*/4096, /*size=*/1024});
+      /*fd=*/7, /*offset=*/4096, /*size=*/1024, /*region_id=*/42});
   ASSERT_TRUE(access.IsConcrete());
   EXPECT_EQ(access->info().fd, 7);
   EXPECT_EQ(access->info().offset, 4096);
   EXPECT_EQ(access->info().size, 1024);
+  EXPECT_EQ(access->info().region_id, 42);
 
   EXPECT_EQ(buffer->releases(), 0);
   access.reset();
@@ -265,14 +266,21 @@ TEST(RawBufferTest, ExternalDmaAccessCApi) {
   int fd = -1;
   uint64_t offset = 0;
   uint64_t size = 0;
+  uint64_t region_id = 0;
   EXPECT_THAT(pjrt::PjrtErrorToStatus(
                   access.vtable->get_info(&access, &fd, &offset, &size)),
               absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(pjrt::PjrtErrorToStatus(
+                  access.vtable->get_region_id(&access, &region_id)),
+              absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
 
-  buffer->SetInfo(PjRtRawBufferInterface::ExternalDmaInfo{/*fd=*/7});
+  buffer->SetInfo(PjRtRawBufferInterface::ExternalDmaInfo{
+      /*fd=*/7, /*offset=*/0, /*size=*/0, /*region_id=*/99});
   EXPECT_EQ(event.state(), PJRT_DeviceEvent_State_Ready);
   ASSERT_EQ(access.vtable->get_info(&access, &fd, &offset, &size), nullptr);
   EXPECT_EQ(fd, 7);
+  ASSERT_EQ(access.vtable->get_region_id(&access, &region_id), nullptr);
+  EXPECT_EQ(region_id, 99);
 
   EXPECT_EQ(buffer->releases(), 0);
   access.vtable->destroy(&access);
@@ -291,8 +299,12 @@ TEST(RawBufferTest, ExternalDmaAccessCApiError) {
   int fd = -1;
   uint64_t offset = 0;
   uint64_t size = 0;
+  uint64_t region_id = 0;
   EXPECT_THAT(pjrt::PjrtErrorToStatus(
                   access.vtable->get_info(&access, &fd, &offset, &size)),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(pjrt::PjrtErrorToStatus(
+                  access.vtable->get_region_id(&access, &region_id)),
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
   access.vtable->destroy(&access);
 }
@@ -326,6 +338,41 @@ TEST(RawBufferTest, ExternalDmaAccessOlderPlugin) {
   ASSERT_TRUE(access.IsError());
   EXPECT_THAT(access.GetError(),
               absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(RawBufferTest, ExternalDmaAccessOlderPluginWithoutRegionId) {
+  auto buffer = tsl::MakeRef<FakeExternalDmaRawBuffer>();
+  static const PJRT_RawBuffer_FunctionTable* const kForeign = buffer->vtable;
+  static const PJRT_RawBuffer_FunctionTable kWithoutRegionId = [] {
+    PJRT_RawBuffer_FunctionTable table = *kForeign;
+    table.acquire_external_dma_access =
+        +[](PJRT_RawBuffer* raw_buffer,
+            PJRT_ExternalDmaAccess* access) -> PJRT_Error* {
+      if (PJRT_Error* error =
+              kForeign->acquire_external_dma_access(raw_buffer, access)) {
+        return error;
+      }
+      static const PJRT_ExternalDmaAccess_FunctionTable kOlderAccess = [&] {
+        PJRT_ExternalDmaAccess_FunctionTable access_table = *access->vtable;
+        access_table.struct_size =
+            offsetof(PJRT_ExternalDmaAccess_FunctionTable, get_region_id);
+        return access_table;
+      }();
+      access->vtable = &kOlderAccess;
+      return nullptr;
+    };
+    return table;
+  }();
+  buffer->vtable = &kWithoutRegionId;
+
+  auto access = AcquireThroughCApi(buffer.get());
+  buffer->SetInfo(PjRtRawBufferInterface::ExternalDmaInfo{
+      /*fd=*/7, /*offset=*/4096, /*size=*/1024, /*region_id=*/42});
+  ASSERT_TRUE(access.IsConcrete());
+  EXPECT_EQ(access->info().fd, 7);
+  EXPECT_EQ(access->info().offset, 4096);
+  EXPECT_EQ(access->info().size, 1024);
+  EXPECT_EQ(access->info().region_id, 0);
 }
 
 }  // namespace xla
