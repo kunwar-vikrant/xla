@@ -286,23 +286,42 @@ class Array {
     }
   }
 
-  // Fills the array with random uniform variables in the [min_value, max_value]
-  // range. Defined for integral types.
-  template <typename = typename std::enable_if<is_specialized_integral_v<T>>>
+  // Fills the array with random uniform values in the [min_value, max_value]
+  // range for integral types (up to 64 bits), or [min_value, max_value) for
+  // floating-point types (narrower floating-point types may round up to
+  // max_value; requires max_value - min_value <= double max).
   void FillRandomUniform(const T& min_value, const T& max_value,
-                         int seed = 12345) {
-    using RngInputType =
-        std::conditional_t<std::is_integral_v<T>, T,
-                           std::conditional_t<std::numeric_limits<T>::is_signed,
-                                              int64_t, uint64_t>>;
-    static_assert(std::numeric_limits<T>::digits <=
-                  std::numeric_limits<RngInputType>::digits);
+                         int seed = 12345)
+    requires((is_specialized_integral_v<T> &&
+              std::numeric_limits<T>::digits <=
+                  (std::numeric_limits<T>::is_signed
+                       ? std::numeric_limits<int64_t>::digits
+                       : std::numeric_limits<uint64_t>::digits)) ||
+             is_specialized_floating_point_v<T>)
+  {
     std::mt19937 g(seed);
-    std::uniform_int_distribution<RngInputType> distribution(
-        static_cast<RngInputType>(min_value),
-        static_cast<RngInputType>(max_value));
-    for (int64_t i = 0; i < num_elements(); ++i) {
-      values_[i] = static_cast<T>(distribution(g));
+    if constexpr (is_specialized_integral_v<T>) {
+      using RngInputType = std::conditional_t<
+          std::is_same_v<T, int16_t> || std::is_same_v<T, uint16_t> ||
+              std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t> ||
+              std::is_same_v<T, int64_t> || std::is_same_v<T, uint64_t>,
+          T,
+          std::conditional_t<std::numeric_limits<T>::is_signed, int64_t,
+                             uint64_t>>;
+      static_assert(std::numeric_limits<T>::digits <=
+                    std::numeric_limits<RngInputType>::digits);
+      std::uniform_int_distribution<RngInputType> distribution(
+          static_cast<RngInputType>(min_value),
+          static_cast<RngInputType>(max_value));
+      for (int64_t i = 0; i < num_elements(); ++i) {
+        values_[i] = static_cast<T>(distribution(g));
+      }
+    } else {
+      std::uniform_real_distribution<double> distribution(
+          static_cast<double>(min_value), static_cast<double>(max_value));
+      for (int64_t i = 0; i < num_elements(); ++i) {
+        values_[i] = static_cast<T>(distribution(g));
+      }
     }
   }
 

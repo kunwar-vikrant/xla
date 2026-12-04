@@ -946,6 +946,7 @@ xla_cc_test(
     srcs = ["array_test.cc"],
     deps = [
         ":array",
+        ":types",
         "//xla/hlo/testlib:test",
         "//xla/tsl/platform:test_main",
         "@com_google_absl//absl/log:check",

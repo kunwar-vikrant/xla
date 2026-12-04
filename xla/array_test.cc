@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/array.h"
 
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
@@ -26,6 +27,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/hlo/testlib/test.h"
+#include "xla/types.h"
 
 namespace xla {
 namespace {
@@ -360,6 +362,66 @@ TEST(ArrayTest, Fill) {
       EXPECT_EQ(fullof7(n1, n2), 11);
     }
   }
+}
+
+template <typename T>
+concept CanFillRandomUniform =
+    requires(Array<T> arr, T v) { arr.FillRandomUniform(v, v); };
+
+static_assert(CanFillRandomUniform<int32_t>);
+static_assert(CanFillRandomUniform<int8_t>);
+static_assert(CanFillRandomUniform<s4>);
+static_assert(CanFillRandomUniform<float>);
+static_assert(CanFillRandomUniform<bfloat16>);
+static_assert(!CanFillRandomUniform<complex64>);
+static_assert(!CanFillRandomUniform<std::string>);
+
+TEST(ArrayTest, FillRandomUniform) {
+  Array<int32_t> ints({64});
+  ints.FillRandomUniform(-5, 5, /*seed=*/42);
+  for (int32_t v : ints) {
+    EXPECT_GE(v, -5);
+    EXPECT_LE(v, 5);
+  }
+
+  Array<int8_t> int8s({64});
+  int8s.FillRandomUniform(-50, 50, /*seed=*/42);
+  for (int8_t v : int8s) {
+    EXPECT_GE(v, -50);
+    EXPECT_LE(v, 50);
+  }
+
+  Array<s4> s4s({64});
+  s4s.FillRandomUniform(s4(-4), s4(3), /*seed=*/42);
+  for (s4 v : s4s) {
+    EXPECT_GE(v, s4(-4));
+    EXPECT_LE(v, s4(3));
+  }
+
+  Array<float> floats({64});
+  floats.FillRandomUniform(1.15f, 10.0f, /*seed=*/42);
+  bool has_fractional_float = false;
+  for (float v : floats) {
+    EXPECT_GE(v, 1.15f);
+    EXPECT_LE(v, 10.0f);
+    if (std::floor(v) != v) {
+      has_fractional_float = true;
+    }
+  }
+  EXPECT_TRUE(has_fractional_float);
+
+  Array<bfloat16> bf16s({64});
+  bf16s.FillRandomUniform(bfloat16(0.0f), bfloat16(1.0f), /*seed=*/42);
+  bool has_fractional_bf16 = false;
+  for (bfloat16 v : bf16s) {
+    float f = static_cast<float>(v);
+    EXPECT_GE(f, 0.0f);
+    EXPECT_LE(f, 1.0f);
+    if (f > 0.0f && f < 1.0f) {
+      has_fractional_bf16 = true;
+    }
+  }
+  EXPECT_TRUE(has_fractional_bf16);
 }
 
 TEST(ArrayTest, DataPointer) {
